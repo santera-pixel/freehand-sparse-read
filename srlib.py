@@ -10,7 +10,10 @@ Deterministic output: no timestamps in what the verbs print, so prompt caches st
 """
 from __future__ import annotations
 
+import codecs
+import csv
 import fnmatch
+import glob as globmod
 import hashlib
 import json
 import os
@@ -20,11 +23,25 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Sequence
 
-VERSION = "0.2.0"
+STATE_SCHEMA = 1
+
+
+def version() -> str:
+    """The one version source: addon.json next to this file."""
+    try:
+        m = json.loads((Path(__file__).resolve().parent / "addon.json").read_text(encoding="utf-8"))
+        return str(m.get("version") or "0.0.0")
+    except (OSError, ValueError):
+        return "0.0.0"
+
+
+VERSION = version()
 CHARS_PER_TOKEN = 4
 BULK_EXTS = [".log", ".jsonl", ".ndjson", ".csv", ".tsv", ".json", ".xml", ".svg", ".html", ".htm", ".sql",
              ".lock", ".min.js", ".min.css", ".map"]
@@ -49,6 +66,13 @@ DEFAULTS: dict[str, Any] = {
     "tail_lines": 30,               # sr tail: default number of trailing lines
     "dir_max_files": 12,            # sr look DIR: largest files listed
     "run_head": 40,                 # sr run: output lines shown before the pointer to the saved file
+    "run_timeout": 300,             # sr run: seconds before the command is killed (0 = no limit)
+    "ignore": [],                   # glob patterns find DIR / look DIR skip (also .sparseread.json {"ignore": [...]})
+    "map_sample": 5000,             # sr map: lines profiled
+    "look_sample_lines": 5000,      # sr look: lines sampled for files over look_sample_bytes
+    "look_sample_bytes": 33554432,  # sr look: files bigger than this are sampled, not read whole
+    "bench_budget_ms": 25.0,        # sr doctor --bench: in-process gate budget (average ms)
+    "hook_budget_ms": 300.0,        # sr doctor --bench: end-to-end hook budget (average ms, python startup included)
 }
 MODES = ("auto", "advisory", "native")
 BS = chr(92)
@@ -104,6 +128,7 @@ def save_config(updates: dict[str, Any]) -> Path:
     except (OSError, ValueError):
         pass
     cfg.update(updates)
+    cfg["schema"] = STATE_SCHEMA
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -140,15 +165,49 @@ class ReadError(Exception):
     pass
 
 
-def decode_bytes(raw: bytes) -> str:
-    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+_UTF16_BOMS = (bytes([255, 254]), bytes([254, 255]))
+_UTF8_BOM = bytes([239, 187, 191])
+
+
+def _pick_encoding(raw: bytes, final: bool = True) -> str:
+    """utf-16 (BOM) > utf-8 > cp1252 > latin-1.  With final=False the sample may end mid-character."""
+    if raw.startswith(_UTF16_BOMS):
+        return "utf-16"
+    if final:
         try:
-            return raw.decode("utf-16")
+            raw.decode("utf-8")
+            return "utf-8-sig" if raw.startswith(_UTF8_BOM) else "utf-8"
         except UnicodeDecodeError:
             pass
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raw = raw[3:]
-    return raw.decode("utf-8", "replace")
+    else:
+        for cut in range(0, 4):
+            probe = raw[: len(raw) - cut] if cut else raw
+            try:
+                probe.decode("utf-8")
+                return "utf-8-sig" if probe.startswith(_UTF8_BOM) else "utf-8"
+            except UnicodeDecodeError:
+                continue
+    try:
+        raw.decode("cp1252")
+        return "cp1252"
+    except UnicodeDecodeError:
+        return "latin-1"
+
+
+def decode_bytes(raw: bytes) -> str:
+    return raw.decode(_pick_encoding(raw), "replace")
+
+
+def file_encoding(path: Path) -> str:
+    """Display name of the encoding *path* is read with (utf-8, cp1252, latin-1, utf-16)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(65536)
+            whole = len(head) < 65536
+    except OSError:
+        return "utf-8"
+    enc = _pick_encoding(head, final=whole)
+    return "utf-8" if enc == "utf-8-sig" else enc
 
 
 def read_text(path: Path) -> str:
@@ -164,6 +223,63 @@ def split_lines(text: str) -> list[str]:
     if lines and lines[-1] == "":
         lines.pop()
     return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+def iter_lines(path: Path):
+    """Yield the lines of *path* without terminators, streaming in 1 MB chunks (bounded memory)."""
+    try:
+        fh = open(path, "rb")
+    except OSError as exc:
+        raise ReadError(f"cannot read {path}: {exc.strerror or exc}") from None
+    with fh:
+        head = fh.read(65536)
+        if not head:
+            return
+        enc = _pick_encoding(head, final=len(head) < 65536)
+        fh.seek(0)
+        dec = codecs.getincrementaldecoder(enc)(errors="replace")
+        buf = ""
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            buf += dec.decode(chunk)
+            if NL in buf:
+                parts = buf.split(NL)
+                buf = parts.pop()
+                for ln in parts:
+                    yield ln[:-1] if ln.endswith(chr(13)) else ln
+        buf += dec.decode(b"", True)
+        if buf:
+            yield buf[:-1] if buf.endswith(chr(13)) else buf
+
+
+def read_head_lines(path: Path, limit: int) -> list[str]:
+    return list(islice(iter_lines(path), max(0, int(limit))))
+
+
+def _quick_lines(path: Path, need: int) -> tuple[int, bool]:
+    """Count lines, stopping once *need* are seen: (count, complete).  Keeps the gate fast on huge files."""
+    lf = bytes([10])
+    count = 0
+    last = lf
+    total = 0
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                count += chunk.count(lf)
+                last = chunk[-1:]
+                if count >= need:
+                    return count, False
+    except OSError:
+        return 0, True
+    if total and last != lf:
+        count += 1
+    return count, True
 
 
 def is_binary(path: Path) -> bool:
@@ -302,17 +418,15 @@ def candidate_reason(path: Path, cfg: dict[str, Any]) -> str | None:
         return f"{ext} bulk format"
     if st.st_size < int(cfg.get("min_bytes") or 20000) or is_binary(path):
         return None
-    size, lines = count_lines_bytes(path)
-    if lines < int(cfg.get("min_lines") or 300):
-        if size >= min_bulk:
-            try:
-                longest = max((len(x) for x in split_lines(read_text(path)[:2_000_000])), default=0)
-            except ReadError:
-                longest = 0
+    need = int(cfg.get("min_lines") or 300)
+    lines, complete = _quick_lines(path, need)
+    if lines < need:
+        if st.st_size >= min_bulk:
+            longest = max((len(x) for x in read_head_lines(path, 200)), default=0)
             if longest >= int(cfg.get("minified_line_chars") or 1500):
                 return "minified (very long lines)"
         return None
-    return f"{lines:,} lines"
+    return f"{lines:,} lines" if complete else f"{lines:,}+ lines"
 
 
 def session_start_ts(session_dir: Path | None) -> float | None:
@@ -370,6 +484,44 @@ def _allowed(path: Path, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any]
     return False
 
 
+def _project_list(cwd: str | os.PathLike[str] | None, key: str) -> list[str]:
+    if not cwd:
+        return []
+    try:
+        data = json.loads((Path(cwd) / ".sparseread.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get(key), list):
+            return [str(x) for x in data[key]]
+    except (OSError, ValueError, TypeError):
+        pass
+    return []
+
+
+def _ignore_patterns(cwd: str | os.PathLike[str] | None, cfg: dict[str, Any],
+                     *dirs: str | os.PathLike[str] | None) -> list[str]:
+    """cfg["ignore"] plus .sparseread.json {"ignore": [...]} of the cwd and any searched dirs."""
+    pats = [str(x) for x in (cfg.get("ignore") or [])] + _project_list(cwd, "ignore")
+    for d in dirs:
+        pats.extend(_project_list(d, "ignore"))
+    return pats
+
+
+def _ignored(path: Path, root: Path, pats: Sequence[str]) -> bool:
+    if not pats:
+        return False
+    sep = chr(92)
+    full = os.path.normcase(str(path)).replace(sep, "/")
+    try:
+        rel = os.path.normcase(str(path.relative_to(root))).replace(sep, "/")
+    except ValueError:
+        rel = full
+    base = os.path.normcase(path.name)
+    for pat in pats:
+        g = os.path.normcase(pat).replace(sep, "/")
+        if fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(base, g) or fnmatch.fnmatch(full, g):
+            return True
+    return False
+
+
 def gate_candidates(command: str, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any],
                     session_dir: Path | None = None) -> list[tuple[Path, str]]:
     """Qualifying whole-file read targets in *command* as (path, reason)."""
@@ -379,9 +531,22 @@ def gate_candidates(command: str, cwd: str | os.PathLike[str] | None, cfg: dict[
     started = session_start_ts(session_dir) if session_dir else None
     out: list[tuple[Path, str]] = []
     seen: set[str] = set()
+    expanded: list[str] = []
     for raw in files:
-        if any(ch in raw for ch in "*?[]") or raw == "-":
+        if raw == "-":
             continue
+        if any(ch in raw for ch in "*?[]"):
+            pat = os.path.expanduser(raw)
+            if not os.path.isabs(pat):
+                pat = os.path.join(str(cwd or os.getcwd()), pat)
+            try:
+                hits = sorted(globmod.glob(pat, recursive=True))[:200]
+            except (OSError, re.error):
+                hits = []
+            expanded.extend(h for h in hits if os.path.isfile(h))
+        else:
+            expanded.append(raw)
+    for raw in expanded:
         try:
             p = resolve_target(raw, cwd).resolve()
         except OSError:
@@ -457,20 +622,30 @@ def _state_path(session: str) -> Path:
     return sessions_dir() / f"{re.sub(r'[^A-Za-z0-9._-]', '_', session)}.json"
 
 
+def _empty_state(session: str) -> dict[str, Any]:
+    return {"schema": STATE_SCHEMA, "session": session, "gated": {}, "nudged": {}, "pending": {}, "seen": {}}
+
+
 def load_session_state(session: str) -> dict[str, Any]:
+    """Session state, migrated on load to the current schema (missing maps are added, never dropped)."""
     try:
         data = json.loads(_state_path(session).read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            data.setdefault("gated", {})
-            data.setdefault("nudged", {})
+            for k in ("gated", "nudged", "pending", "seen"):
+                if not isinstance(data.get(k), dict):
+                    data[k] = {}
+            data["schema"] = STATE_SCHEMA
+            data.setdefault("session", session)
             return data
     except (OSError, ValueError):
         pass
-    return {"gated": {}, "nudged": {}}
+    return _empty_state(session)
 
 
 def save_session_state(session: str, state: dict[str, Any]) -> None:
     try:
+        state["schema"] = STATE_SCHEMA
+        state["session"] = session
         path = _state_path(session)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -498,6 +673,96 @@ def _prune_sessions(max_age_days: float = 7.0) -> None:
         pass
 
 
+# ---- coverage: which line ranges of a file this session has already been shown ---------------------------------- #
+
+def current_session() -> str:
+    """The FreeHand session id for sr verbs run from bash (FREEHAND_SESSION is the session directory)."""
+    sid = os.environ.get("SR_SESSION") or ""
+    if sid:
+        return sid
+    sdir = os.environ.get("FREEHAND_SESSION") or ""
+    return Path(sdir).name if sdir else ""
+
+
+def merge_ranges(ranges: Sequence[Sequence[int]]) -> list[list[int]]:
+    out: list[list[int]] = []
+    for a, b in sorted((int(x[0]), int(x[1])) for x in ranges if int(x[0]) <= int(x[1])):
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def clip_ranges(ranges: Sequence[Sequence[int]], n: int) -> list[list[int]]:
+    out: list[list[int]] = []
+    for a, b in merge_ranges(ranges):
+        a, b = max(1, a), min(n, b)
+        if a <= b:
+            out.append([a, b])
+    return out
+
+
+def _complement(merged: Sequence[Sequence[int]], n: int) -> list[list[int]]:
+    out: list[list[int]] = []
+    prev = 1
+    for a, b in merged:
+        if a > prev:
+            out.append([prev, a - 1])
+        prev = max(prev, b + 1)
+    if prev <= n:
+        out.append([prev, n])
+    return out
+
+
+def _range_str(ranges: Sequence[Sequence[int]], limit: int = 6) -> str:
+    parts = [f"{a}" if a == b else f"{a}-{b}" for a, b in ranges[:limit]]
+    if len(ranges) > limit:
+        parts.append("...")
+    return ", ".join(parts) if parts else "-"
+
+
+def _line_ranges(lines: Sequence[Sequence[int]]) -> list[list[int]]:
+    """Printed (line_no, text) pairs or {"n", "text"} dicts -> merged [[a, b], ...] of consecutive lines."""
+    out: list[list[int]] = []
+    nums = sorted(int(x["n"]) if isinstance(x, dict) else int(x[0]) for x in lines)
+    for n in nums:
+        if out and n <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], n)
+        else:
+            out.append([n, n])
+    return out
+
+
+def record_seen(path: Path, ranges: Sequence[Sequence[int]], session: str = "") -> None:
+    """Remember that this session was shown these line ranges of *path* (best effort, never raises)."""
+    ranges = [[int(r[0]), int(r[1])] for r in ranges if int(r[0]) <= int(r[1])]
+    if not ranges:
+        return
+    sid = session or current_session()
+    if not sid:
+        return
+    try:
+        key = os.path.normcase(str(Path(path).resolve()))
+        state = load_session_state(sid)
+        cur = state["seen"].get(key) or []
+        state["seen"][key] = merge_ranges(list(cur) + ranges)
+        save_session_state(sid, state)
+    except Exception:  # noqa: BLE001 - coverage is advice, never an error
+        pass
+
+
+def seen_ranges(path: Path, session: str = "") -> list[list[int]]:
+    sid = session or current_session()
+    if not sid:
+        return []
+    try:
+        key = os.path.normcase(str(Path(path).resolve()))
+        return merge_ranges(load_session_state(sid)["seen"].get(key) or [])
+    except Exception:  # noqa: BLE001
+        return []
+
+
 # ---- the gate decision (pre_bash) --------------------------------------------------------------------------------- #
 
 def file_key(path: Path) -> str:
@@ -518,18 +783,33 @@ def _rel(path: Path, cwd: str | os.PathLike[str] | None) -> str:
     return rel.replace("\\", "/")
 
 
-def directive_text(path: Path, reason: str, cwd: str | os.PathLike[str] | None) -> str:
+def directive_text(path: Path, reason: str, cwd: str | os.PathLike[str] | None,
+                   seen: Sequence[Sequence[int]] | None = None, n_lines: int = 0) -> str:
     p = _rel(path, cwd)
     size, lines = count_lines_bytes(path)
+    if n_lines:
+        lines = n_lines
     first = min(60, max(1, lines))
+    seen_line = ""
+    if seen:
+        s = merge_ranges(seen)
+        unseen = _complement(s, lines)
+        if unseen:
+            u = unseen[0]
+            first = u[0]
+            seen_line = (f" Already read this session: {_range_str(s)}; continue at line {u[0]}." if len(s) <= 2
+                         else f" Already read this session: {_range_str(s, 4)}; continue at line {u[0]}.")
+        else:
+            seen_line = f" Already read this session: {_range_str(s)}."
+    last = min(lines, first + 59)
     return (
-        f"sparse-read: reading {p} whole ({reason}, {fmt_bytes(size)} \u2248 {fmt_k(size / CHARS_PER_TOKEN)} "
-        f"tokens) would load all of it into context at once. Read it sparsely instead:\n"
-        f"  sr look {p}                  card: size, shape, outline, suggested reads\n"
-        f"  sr find {p} \"pattern\" -i     matching lines with line numbers\n"
-        f"  sr slice {p} 1 {first}         a line-numbered range (address it as {p}:1-{first})\n"
-        f"Then re-run the same command to read it whole (allowed once for this file), or prefix SR_NATIVE=1 to bypass "
-        f"on purpose."
+        f"sparse-read: reading {p} whole ({reason}, {fmt_bytes(size)} ≈ {fmt_k(size / CHARS_PER_TOKEN)} "
+        f"tokens) would load all of it into context at once.{seen_line} Read it sparsely instead:" + NL +
+        f"  sr look {p}                  card: size, shape, outline, suggested reads" + NL +
+        f"  sr find {p} \"pattern\" -i     matching lines with line numbers" + NL +
+        f"  sr slice {p} {first} {last}         a line-numbered range (address it as {p}:{first}-{last})" + NL +
+        "Then re-run the same command to read it whole (allowed once for this file), or prefix SR_NATIVE=1 to "
+        "bypass on purpose."
     )[:980]
 
 
@@ -580,7 +860,7 @@ def gate_decision(payload: dict[str, Any], cfg: dict[str, Any] | None = None) ->
     session = str(payload.get("session") or "")
     cwd = payload.get("cwd") or os.getcwd()
     cands = gate_candidates(command, cwd, cfg, find_session_dir(session))
-    state = load_session_state(session) if session else {"gated": {}, "nudged": {}}
+    state = load_session_state(session) if session else _empty_state("")
     cand_keys = {file_key(p) for p, _ in cands}
     changed = _resolve_pending(state, session, command, cand_keys) if session else False
     if not cands:
@@ -601,7 +881,8 @@ def gate_decision(payload: dict[str, Any], cfg: dict[str, Any] | None = None) ->
         append_ledger({"kind": "gate", "session": session, "path": str(path), "cmd": command[:300],
                        "bytes": size, "lines": lines, "reason": reason,
                        "avoided_tokens": round(size / CHARS_PER_TOKEN)})
-        return directive_text(path, reason, cwd)
+        seen = seen_ranges(path, session) if session else []
+        return directive_text(path, reason, cwd, seen=seen)
     if changed and session:
         save_session_state(session, state)
     return None
@@ -806,57 +1087,114 @@ def _clamp_range(a: int, b: int, n: int) -> tuple[int, int]:
     return a, b
 
 
-def cmd_look(raw: str, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any] | None = None) -> str:
+_DOT = chr(183)
+_APX = chr(8776)
+
+
+def look_data(raw: str, cwd: str | os.PathLike[str] | None,
+              cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    """Card for a file or directory: (text, data)."""
     cfg = {**DEFAULTS, **(cfg or load_config())}
     raw, _ = parse_address(raw)
     p0 = resolve_target(raw, cwd)
     if p0.is_dir():
         rp = p0.resolve()
-        return cmd_look_dir(rp, _rel(rp, cwd), cwd, cfg)
-    path, rel, lines = _open_lines(raw, cwd)
-    n = len(lines)
+        return look_dir_data(rp, _rel(rp, cwd), cwd, cfg)
+    path = resolve_target(raw, cwd)
+    if not path.is_file():
+        raise ReadError(f"no such file: {raw}")
+    if is_binary(path):
+        raise ReadError(f"{raw} is a binary file ({fmt_bytes(path.stat().st_size)}); sr reads text only")
+    rel = _rel(path, cwd)
     size = path.stat().st_size
     lang = lang_of(path)
+    enc = file_encoding(path)
+    total = count_lines_bytes(path)[1]
+    sample_cap = int(cfg.get("look_sample_lines") or 5000)
+    sample_bytes = int(cfg.get("look_sample_bytes") or 33554432)
+    sampled = size > sample_bytes and total > sample_cap
+    lines = read_head_lines(path, sample_cap) if sampled else split_lines(read_text(path))
+    n = total if sampled else len(lines)
     blank = sum(1 for ln in lines if not ln.strip())
     longest = max((len(ln) for ln in lines), default=0)
-    avg = (sum(len(ln) for ln in lines) // n) if n else 0
-    out = [f"sparse-read \u00b7 {rel}",
-           f"{n:,} lines \u00b7 {fmt_bytes(size)} \u2248 {fmt_k(size / CHARS_PER_TOKEN)} tokens \u00b7 {lang}",
-           f"shape: {n - blank:,} non-blank \u00b7 {blank:,} blank \u00b7 longest line {longest:,} chars \u00b7 avg {avg} chars"]
-    out.extend(shape_lines(lines, lang, n))
+    avg = (sum(len(ln) for ln in lines) // len(lines)) if lines else 0
+    Q = chr(34)
+    out = [f"sparse-read {_DOT} {rel}",
+           f"{n:,} lines {_DOT} {fmt_bytes(size)} {_APX} {fmt_k(size / CHARS_PER_TOKEN)} tokens {_DOT} {lang}"
+           + (f" {_DOT} {enc}" if enc != "utf-8" else ""),
+           f"shape: {n - blank:,} non-blank {_DOT} {blank:,} blank {_DOT} longest line {longest:,} chars "
+           f"{_DOT} avg {avg} chars" + (f" {_DOT} sampled from first {len(lines):,} lines" if sampled else "")]
+    shapes = shape_lines(lines, lang, len(lines) if sampled else n)
+    out.extend(shapes)
     ol = outline(lines, lang, int(cfg.get("outline_max") or 30))
     if ol:
         out.append(f"outline ({len(ol)} shown, line: text):")
         out.extend("  " + x for x in ol)
-    first = min(60, max(1, n))
-    out.append("suggested:")
-    out.append(f"  sr slice {rel} 1 {first}")
-    if lang in ("log", "text", "jsonl"):
-        out.append(f"  sr find {rel} \"error|exception|fail|timeout\" --regex -i --context 2")
+    sid = current_session()
+    cov: dict[str, Any] | None = None
+    seen = clip_ranges(seen_ranges(path, sid), n) if sid else []
+    if seen:
+        unseen = _complement(seen, n)
+        cov = {"seen": seen, "unseen": unseen}
+        if unseen:
+            left = sum(b - a + 1 for a, b in unseen)
+            out.append(f"coverage this session: seen {_range_str(seen)} {_DOT} unseen {_range_str(unseen)} "
+                       f"({left:,} lines left)")
+        else:
+            out.append(f"coverage this session: all {n:,} lines seen")
+    first = cov["unseen"][0][0] if cov and cov["unseen"] else 1
+    last = min(n, first + 59)
+    suggested = [f"sr slice {rel} {first} {last}"]
+    if lang == "jsonl":
+        suggested.append(f"sr find {rel} {Q}error|fail{Q} --regex -i --context 2")
+        suggested.append(f"sr map {rel}   field histogram, time span, sample values")
+    elif lang in ("csv", "tsv", "json"):
+        suggested.append(f"sr map {rel}   columns/fields, types, sample values")
+    elif lang == "log":
+        suggested.append(f"sr find {rel} {Q}error|exception|fail|timeout{Q} --regex -i --context 2")
         if n > 30:
-            out.append(f"  sr slice {rel} {n - 29} {n}")
+            suggested.append(f"sr slice {rel} {n - 29} {n}")
+        suggested.append(f"sr map {rel}   levels, message templates, time span")
     elif lang == "markdown":
-        out.append(f"  sr find {rel} \"^#{1,3} \" --regex")
-    elif lang == "json":
-        out.append(f"  sr find {rel} \"key\" --context 3")
+        suggested.append(f"sr find {rel} {Q}^#{{1,3}} {Q} --regex")
+    elif lang == "text":
+        suggested.append(f"sr find {rel} {Q}error|fail{Q} --regex -i --context 2")
+        if n > 30:
+            suggested.append(f"sr slice {rel} {n - 29} {n}")
     else:
-        Q = chr(34)
-        out.append(f"  sr find {rel} {Q}pattern{Q} -i --context 3")
+        suggested.append(f"sr find {rel} {Q}pattern{Q} -i --context 3")
     if lang in _CODE_LANGS and shutil.which("q"):
-        out.append("  q find <symbol>   (code graph: definitions and usages; q is installed)")
-    return NL.join(out)
+        suggested.append("q find <symbol>   (code graph: definitions and usages; q is installed)")
+    out.append("suggested:")
+    out.extend("  " + x for x in suggested)
+    _log_verb("look", path, out)
+    data: dict[str, Any] = {"verb": "look", "path": str(path), "rel": rel, "lines": n, "bytes": size,
+                            "lang": lang, "encoding": enc, "blank": blank, "longest_line": longest,
+                            "avg_chars": avg, "sampled": bool(sampled), "shape": shapes, "outline": ol,
+                            "coverage": cov, "suggested": suggested}
+    return NL.join(out), data
 
 
-def cmd_slice(raw: str, start: int, end: int | None, cwd: str | os.PathLike[str] | None,
-              cfg: dict[str, Any] | None = None) -> str:
+def cmd_look(raw: str, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any] | None = None) -> str:
+    return look_data(raw, cwd, cfg)[0]
+
+
+def slice_data(raw: str, start: int, end: int | None, cwd: str | os.PathLike[str] | None,
+               cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
     cfg = {**DEFAULTS, **(cfg or load_config())}
     raw, rng = parse_address(raw)
     if rng is not None and start == 0:
         start, end = rng
-    path, rel, lines = _open_lines(raw, cwd)
-    n = len(lines)
+    path = resolve_target(raw, cwd)
+    if not path.is_file():
+        raise ReadError(f"no such file: {raw}")
+    if is_binary(path):
+        raise ReadError(f"{raw} is a binary file ({fmt_bytes(path.stat().st_size)}); sr reads text only")
+    rel = _rel(path, cwd)
+    n = count_lines_bytes(path)[1]
     if n == 0:
-        return f"{rel} is empty"
+        return f"{rel} is empty", {"verb": "slice", "path": str(path), "rel": rel, "start": 0, "end": 0,
+                                   "total_lines": 0, "lines": [], "next": None, "capped": False}
     start = start or 1
     if start < 0:
         start = max(1, n + 1 + start)        # -40: the last 40 lines
@@ -868,69 +1206,165 @@ def cmd_slice(raw: str, start: int, end: int | None, cwd: str | os.PathLike[str]
     want_end = end
     if end - start + 1 > cap:
         end = start + cap - 1
+    picked: list[str] = []
+    for i, ln in enumerate(iter_lines(path), 1):
+        if i < start:
+            continue
+        if i > end:
+            break
+        picked.append(ln)
     out = [f"# {rel}:{start}-{end} of {n:,} lines"]
-    out.extend(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+    out.extend(f"{start + k}: {ln}" for k, ln in enumerate(picked))
+    nxt: int | None = None
     if end < want_end:
+        nxt = end + 1
         out.append(f"# capped at {cap} lines; next: sr slice {rel} {end + 1} {min(n, end + cap)}")
     elif end < n:
+        nxt = end + 1
         out.append(f"# next: sr slice {rel} {end + 1} {min(n, end + 80)}")
+    chars = sum(len(x) + 1 for x in out)
     append_ledger({"kind": "verb", "verb": "slice", "path": str(path), "lines": end - start + 1,
-                   "chars": sum(len(x) + 1 for x in out), "tokens": round(sum(len(x) + 1 for x in out) / CHARS_PER_TOKEN)})
-    return "\n".join(out)
+                   "chars": chars, "tokens": round(chars / CHARS_PER_TOKEN)})
+    record_seen(path, [[start, end]])
+    data = {"verb": "slice", "path": str(path), "rel": rel, "start": start, "end": end, "total_lines": n,
+            "next": nxt, "capped": end < want_end,
+            "lines": [{"n": start + k, "text": ln} for k, ln in enumerate(picked)]}
+    return NL.join(out), data
 
 
-def cmd_find(target: str, pattern: str, cwd: str | os.PathLike[str] | None, *, regex: bool = False,
-             ignore_case: bool = False, context: int = 0, max_matches: int | None = None, start_from: int = 0,
-             cfg: dict[str, Any] | None = None) -> str:
-    cfg = {**DEFAULTS, **(cfg or load_config())}
-    raw, rng = parse_address(target)
-    p0 = resolve_target(raw, cwd)
-    if p0.is_dir():
-        rp = p0.resolve()
-        return cmd_find_dir(rp, _rel(rp, cwd), pattern, cwd, regex=regex, ignore_case=ignore_case,
-                            max_matches=max_matches, cfg=cfg)
-    path, rel, lines = _open_lines(raw, cwd)
-    n = len(lines)
-    lo, hi = (rng if rng else (1, n))
-    if start_from:
-        lo = max(lo, start_from)
-    lo, hi = _clamp_range(lo, hi, n)
+def cmd_slice(raw: str, start: int, end: int | None, cwd: str | os.PathLike[str] | None,
+              cfg: dict[str, Any] | None = None) -> str:
+    return slice_data(raw, start, end, cwd, cfg)[0]
+
+def _find_file(path: Path, rel: str, pattern: str, lo: int, hi: int, *, regex: bool,
+               ignore_case: bool, context: int, limit: int,
+               line_cap: int) -> tuple[list[str], dict[str, Any]]:
+    """Stream a file and print matching hunks with line numbers; bounded memory and output."""
     flags = re.IGNORECASE if ignore_case else 0
     try:
         rx = re.compile(pattern, flags) if regex else re.compile(re.escape(pattern), flags)
     except re.error as exc:
         raise ReadError(f"bad regex: {exc}") from None
-    limit = int(max_matches or cfg.get("find_max_matches") or 25)
-    line_cap = int(cfg.get("find_max_lines") or 160)
-    hits = [i for i in range(lo, hi + 1) if rx.search(lines[i - 1])]
-    total = len(hits)
-    out = [f"# {rel}:{lo}-{hi} \u00b7 {total} match{'es' if total != 1 else ''} for "
-           f"{'/' + pattern + '/' if regex else repr(pattern)}" + (" (i)" if ignore_case else "")]
-    if total == 0:
-        return "\n".join(out)
+    body: list[Any] = []                 # (line_no, text) pairs, with None marking a gap between hunks
+    printed: list[tuple[int, str]] = []
+    ring: list[tuple[int, str]] = []
+    total = 0
+    hits = 0
+    next_hit: int | None = None
     shown = 0
     last_printed = 0
-    for idx in hits[:limit]:
-        a = max(lo, idx - context)
-        b = min(hi, idx + context)
-        if last_printed and a > last_printed + 1:
-            out.append("  ...")
-        for j in range(max(a, last_printed + 1), b + 1):
-            out.append(f"{j}: {lines[j - 1]}")
-            shown += 1
-            last_printed = j
-            if shown >= line_cap:
-                break
-        if shown >= line_cap:
+    emit_until = 0
+    for i, ln in enumerate(iter_lines(path), 1):
+        if i > hi:
             break
-    if total > limit:
-        nxt = hits[limit] if limit < total else None
-        out.append(f"# {total - limit} more matches; next: sr find {rel} \"{pattern}\" \u2014 add --from {nxt}")
+        if i < lo:
+            continue
+        if rx.search(ln) is not None:
+            total += 1
+            if hits < limit:
+                hits += 1
+                a = max(lo, i - context)
+                if last_printed and a > last_printed + 1 and shown < line_cap:
+                    body.append(None)
+                for j, txt in ring:
+                    if shown >= line_cap:
+                        break
+                    if j >= max(a, last_printed + 1):
+                        body.append((j, txt))
+                        printed.append((j, txt))
+                        last_printed = j
+                        shown += 1
+                if shown < line_cap:
+                    body.append((i, ln))
+                    printed.append((i, ln))
+                    last_printed = i
+                    shown += 1
+                emit_until = min(hi, i + context)
+            else:
+                if next_hit is None:
+                    next_hit = i
+                # a match past the --max limit is still part of the previous hit's context window
+                if i <= emit_until and shown < line_cap and i > last_printed:
+                    body.append((i, ln))
+                    printed.append((i, ln))
+                    last_printed = i
+                    shown += 1
+        elif i <= emit_until and shown < line_cap and i > last_printed:
+            body.append((i, ln))
+            printed.append((i, ln))
+            last_printed = i
+            shown += 1
+        if context > 0:
+            ring.append((i, ln))
+            if len(ring) > context:
+                ring.pop(0)
+    expr = "/" + pattern + "/" if regex else repr(pattern)
+    header = (f"# {rel}:{lo}-{hi} {_DOT} {total} match{'es' if total != 1 else ''} for {expr}"
+              + (" (i)" if ignore_case else ""))
+    out = [header]
+    for item in body:
+        if item is None:
+            out.append("  ...")
+        else:
+            out.append(f"{item[0]}: {item[1]}")
+    footer_next: int | None = None
+    if total > limit and next_hit is not None:
+        footer_next = next_hit
+        out.append(f"# {total - limit} more matches; next: sr find {rel} \"{pattern}\" " + _EMDASH +
+                   f" add --from {next_hit}")
     elif shown >= line_cap and last_printed < hi:
-        out.append(f"# output capped at {line_cap} lines; next: sr find {rel} \"{pattern}\" --from {last_printed + 1}")
-    append_ledger({"kind": "verb", "verb": "find", "path": str(path), "matches": total,
-                   "chars": sum(len(x) + 1 for x in out), "tokens": round(sum(len(x) + 1 for x in out) / CHARS_PER_TOKEN)})
-    return "\n".join(out)
+        footer_next = last_printed + 1
+        out.append(f"# output capped at {line_cap} lines; next: sr find {rel} \"{pattern}\" --from "
+                   f"{last_printed + 1}")
+    data = {"total": total, "lines": [{"n": n, "text": t} for n, t in printed], "next_from": footer_next,
+            "capped": shown >= line_cap}
+    return out, data
+
+
+_EMDASH = chr(8212)
+
+
+def find_data(target: str, pattern: str, cwd: str | os.PathLike[str] | None, *, regex: bool = False,
+              ignore_case: bool = False, context: int = 0, max_matches: int | None = None,
+              start_from: int = 0, cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    cfg = {**DEFAULTS, **(cfg or load_config())}
+    raw, rng = parse_address(target)
+    p0 = resolve_target(raw, cwd)
+    if p0.is_dir():
+        rp = p0.resolve()
+        return find_dir_data(rp, _rel(rp, cwd), pattern, cwd, regex=regex, ignore_case=ignore_case,
+                             max_matches=max_matches, cfg=cfg)
+    path = p0
+    if not path.is_file():
+        raise ReadError(f"no such file: {raw}")
+    if is_binary(path):
+        raise ReadError(f"{raw} is a binary file ({fmt_bytes(path.stat().st_size)}); sr reads text only")
+    rel = _rel(path, cwd)
+    n = count_lines_bytes(path)[1]
+    lo, hi = (rng if rng else (1, n))
+    if start_from:
+        lo = max(lo, start_from)
+    lo, hi = _clamp_range(lo, hi, n)
+    limit = int(max_matches or cfg.get("find_max_matches") or 25)
+    line_cap = int(cfg.get("find_max_lines") or 160)
+    out, data = _find_file(path, rel, pattern, lo, hi, regex=regex, ignore_case=ignore_case,
+                           context=max(0, context), limit=limit, line_cap=line_cap)
+    text = NL.join(out)
+    chars = sum(len(x) + 1 for x in out)
+    append_ledger({"kind": "verb", "verb": "find", "path": str(path), "matches": data["total"],
+                   "chars": chars, "tokens": round(chars / CHARS_PER_TOKEN)})
+    record_seen(path, _line_ranges(data["lines"]))
+    data = {"verb": "find", "path": str(path), "rel": rel, "lo": lo, "hi": hi, "pattern": pattern,
+            "regex": bool(regex), "ignore_case": bool(ignore_case), "total": data["total"],
+            "lines": data["lines"], "next_from": data["next_from"], "capped": data["capped"]}
+    return text, data
+
+
+def cmd_find(target: str, pattern: str, cwd: str | os.PathLike[str] | None, *, regex: bool = False,
+             ignore_case: bool = False, context: int = 0, max_matches: int | None = None, start_from: int = 0,
+             cfg: dict[str, Any] | None = None) -> str:
+    return find_data(target, pattern, cwd, regex=regex, ignore_case=ignore_case, context=context,
+                     max_matches=max_matches, start_from=start_from, cfg=cfg)[0]
 
 
 # ---- verbs added in 0.2: shapes, directory cards, near, tail, find-dir, run, tune ------------------------------- #
@@ -1009,15 +1443,22 @@ def shape_lines(lines: Sequence[str], lang: str, n: int) -> list[str]:
     return out
 
 
-def cmd_look_dir(path: Path, rel: str, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any]) -> str:
+def look_dir_data(path: Path, rel: str, cwd: str | os.PathLike[str] | None,
+                  cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Directory card: file count, total size, the largest files with hints, suggested reads."""
     Q = chr(34)
     skip = {str(d).lower() for d in (cfg.get("skip_dirs") or [])}
+    ign = _ignore_patterns(cwd, cfg, path)
     files: list[tuple[int, Path]] = []
     total_bytes = 0
+    ignored = 0
     for root, dirs, names in os.walk(path):
         dirs[:] = sorted(d for d in dirs if d.lower() not in skip)
         for nm in names:
             fp = Path(root) / nm
+            if ign and _ignored(fp, path, ign):
+                ignored += 1
+                continue
             try:
                 st = fp.stat()
             except OSError:
@@ -1026,9 +1467,12 @@ def cmd_look_dir(path: Path, rel: str, cwd: str | os.PathLike[str] | None, cfg: 
             files.append((st.st_size, fp))
     files.sort(key=lambda t: (-t[0], str(t[1]).lower()))
     shown = int(cfg.get("dir_max_files") or 12)
-    out = [f"sparse-read · {rel}/ (directory)",
-           f"{len(files):,} files · {fmt_bytes(total_bytes)} total · largest {min(len(files), shown)} shown:"]
+    out = [f"sparse-read {_DOT} {rel}/ (directory)",
+           f"{len(files):,} files {_DOT} {fmt_bytes(total_bytes)} total"
+           + (f" {_DOT} {ignored} ignored" if ignored else "")
+           + f" {_DOT} largest {min(len(files), shown)} shown:"]
     big: Path | None = None
+    largest: list[dict[str, Any]] = []
     for size, fp in files[:shown]:
         r = _rel(fp, cwd)
         reason = candidate_reason(fp, cfg)
@@ -1037,62 +1481,109 @@ def cmd_look_dir(path: Path, rel: str, cwd: str | os.PathLike[str] | None, cfg: 
             if big is None:
                 big = fp
             if ext_of(fp) in (".log", ".jsonl", ".ndjson", ".csv", ".tsv"):
-                hint = f" → sr find {r} {Q}error|fail{Q} --regex -i"
+                hint = f" -> sr find {r} {Q}error|fail{Q} --regex -i"
             else:
-                hint = f" → sr look {r}"
+                hint = f" -> sr look {r}"
+        largest.append({"path": r, "bytes": size, "hint": hint})
         out.append(f"  {fmt_bytes(size):>9}  {r}{hint}")
-    out.append("suggested:")
-    out.append(f"  sr find {rel} {Q}pattern{Q} -i      literal search across the directory (file:line hits)")
+    suggested = [f"sr find {rel} {Q}pattern{Q} -i      literal search across the directory (file:line hits)"]
     if big is not None:
-        out.append(f"  sr look {_rel(big, cwd)}")
+        suggested.append(f"sr look {_rel(big, cwd)}")
+    out.append("suggested:")
+    out.extend("  " + x for x in suggested)
     _log_verb("look", path, out)
-    return NL.join(out)
+    data: dict[str, Any] = {"verb": "look", "dir": rel, "path": str(path), "files": len(files),
+                            "bytes": total_bytes, "ignored": ignored, "largest": largest,
+                            "suggested": suggested}
+    return NL.join(out), data
 
 
-def cmd_near(raw: str, line: int, cwd: str | os.PathLike[str] | None, radius: int = 0,
-             cfg: dict[str, Any] | None = None) -> str:
+def cmd_look_dir(path: Path, rel: str, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any]) -> str:
+    return look_dir_data(path, rel, cwd, cfg)[0]
+
+
+def near_data(raw: str, line: int, cwd: str | os.PathLike[str] | None, radius: int = 0,
+              cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
     cfg = {**DEFAULTS, **(cfg or load_config())}
     raw2, rng = parse_address(raw)
     if rng is not None and not line:
         line = rng[0]
-    path, rel, lines = _open_lines(raw2, cwd)
-    n = len(lines)
+    path = resolve_target(raw2, cwd)
+    if not path.is_file():
+        raise ReadError(f"no such file: {raw2}")
+    if is_binary(path):
+        raise ReadError(f"{raw2} is a binary file ({fmt_bytes(path.stat().st_size)}); sr reads text only")
+    rel = _rel(path, cwd)
+    n = count_lines_bytes(path)[1]
     if n == 0:
-        return f"{rel} is empty"
+        return f"{rel} is empty", {"verb": "near", "path": str(path), "rel": rel, "line": 0, "start": 0,
+                                   "end": 0, "total_lines": 0, "lines": []}
     r = max(0, min(int(radius or cfg.get("near_radius") or 6), 80))
     line = max(1, min(int(line or 1), n))
     a, b = max(1, line - r), min(n, line + r)
+    picked: list[tuple[int, str]] = []
+    for i, ln in enumerate(iter_lines(path), 1):
+        if i < a:
+            continue
+        if i > b:
+            break
+        picked.append((i, ln))
     out = [f"# {rel}:{a}-{b} of {n:,} lines (near {line}; '>' marks it)"]
-    for i in range(a, b + 1):
-        out.append(f"{'>' if i == line else ' '}{i}: {lines[i - 1]}")
+    out.extend(f"{'>' if i == line else ' '}{i}: {ln}" for i, ln in picked)
     if b < n:
         out.append(f"# next: sr slice {rel} {b + 1} {min(n, b + 80)}")
     _log_verb("near", path, out, line=line)
-    return NL.join(out)
+    record_seen(path, [[a, b]])
+    data = {"verb": "near", "path": str(path), "rel": rel, "line": line, "start": a, "end": b,
+            "total_lines": n, "lines": [{"n": i, "text": ln, "target": i == line} for i, ln in picked]}
+    return NL.join(out), data
 
 
-def cmd_tail(raw: str, count: int, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any] | None = None) -> str:
+def cmd_near(raw: str, line: int, cwd: str | os.PathLike[str] | None, radius: int = 0,
+             cfg: dict[str, Any] | None = None) -> str:
+    return near_data(raw, line, cwd, radius, cfg)[0]
+
+
+def tail_data(raw: str, count: int, cwd: str | os.PathLike[str] | None,
+              cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
     cfg = {**DEFAULTS, **(cfg or load_config())}
     raw2, _ = parse_address(raw)
-    path, rel, lines = _open_lines(raw2, cwd)
-    n = len(lines)
+    path = resolve_target(raw2, cwd)
+    if not path.is_file():
+        raise ReadError(f"no such file: {raw2}")
+    if is_binary(path):
+        raise ReadError(f"{raw2} is a binary file ({fmt_bytes(path.stat().st_size)}); sr reads text only")
+    rel = _rel(path, cwd)
+    n = count_lines_bytes(path)[1]
     if n == 0:
-        return f"{rel} is empty"
+        return f"{rel} is empty", {"verb": "tail", "path": str(path), "rel": rel, "start": 0, "end": 0,
+                                   "total_lines": 0, "lines": []}
     k = max(1, min(int(count or cfg.get("tail_lines") or 30), int(cfg.get("slice_max_lines") or 200)))
+    bucket: deque[tuple[int, str]] = deque(maxlen=k)
+    for i, ln in enumerate(iter_lines(path), 1):
+        bucket.append((i, ln))
     a = max(1, n - k + 1)
     out = [f"# {rel}:{a}-{n} of {n:,} lines (last {n - a + 1})"]
-    out.extend(f"{i}: {lines[i - 1]}" for i in range(a, n + 1))
+    out.extend(f"{i}: {ln}" for i, ln in bucket)
     _log_verb("tail", path, out)
-    return NL.join(out)
+    record_seen(path, [[a, n]])
+    data = {"verb": "tail", "path": str(path), "rel": rel, "start": a, "end": n, "total_lines": n,
+            "lines": [{"n": i, "text": ln} for i, ln in bucket]}
+    return NL.join(out), data
+
+
+def cmd_tail(raw: str, count: int, cwd: str | os.PathLike[str] | None,
+             cfg: dict[str, Any] | None = None) -> str:
+    return tail_data(raw, count, cwd, cfg)[0]
 
 
 _SKIP_EXT = {".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".exe", ".dll", ".so",
              ".dylib", ".woff", ".woff2", ".ttf", ".mp3", ".mp4", ".class", ".o", ".a", ".bin"}
 
 
-def cmd_find_dir(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike[str] | None, *,
-                 regex: bool = False, ignore_case: bool = False, max_matches: int | None = None,
-                 cfg: dict[str, Any] | None = None) -> str:
+def find_dir_data(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike[str] | None, *,
+                  regex: bool = False, ignore_case: bool = False, max_matches: int | None = None,
+                  cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
     """Recursive literal/regex search under a directory: one file:line hit per matching file, capped."""
     cfg = {**DEFAULTS, **(cfg or load_config())}
     flags = re.IGNORECASE if ignore_case else 0
@@ -1102,6 +1593,7 @@ def cmd_find_dir(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike
         raise ReadError(f"bad regex: {exc}") from None
     limit = int(max_matches or 40)
     skip = {str(d).lower() for d in (cfg.get("skip_dirs") or [])}
+    ign = _ignore_patterns(cwd, cfg, directory)
     scanned = 0
     hits: list[tuple[Path, int, int, str]] = []
     stop = False
@@ -1110,6 +1602,8 @@ def cmd_find_dir(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike
         for nm in sorted(names):
             fp = Path(root) / nm
             if ext_of(fp) in _SKIP_EXT:
+                continue
+            if ign and _ignored(fp, directory, ign):
                 continue
             try:
                 st = fp.stat()
@@ -1120,16 +1614,15 @@ def cmd_find_dir(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike
             if is_binary(fp):
                 continue
             scanned += 1
+            first_no, first_txt, total = 0, "", 0
             try:
-                ls = split_lines(read_text(fp))
+                for i, ln in enumerate(iter_lines(fp), 1):
+                    if rx.search(ln):
+                        total += 1
+                        if not first_no:
+                            first_no, first_txt = i, ln.strip()[:120]
             except ReadError:
                 continue
-            first_no, first_txt, total = 0, "", 0
-            for i, ln in enumerate(ls, 1):
-                if rx.search(ln):
-                    total += 1
-                    if not first_no:
-                        first_no, first_txt = i, ln.strip()[:120]
             if total:
                 hits.append((fp, total, first_no, first_txt))
                 if len(hits) >= 200:
@@ -1143,18 +1636,35 @@ def cmd_find_dir(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike
     total_hits = sum(h[1] for h in hits)
     Q = chr(34)
     expr = "/" + pattern + "/" if regex else Q + pattern + Q
-    out = [f"# {rel}/ · {total_hits:,} matches in {len(hits)} files ({scanned:,} text files scanned"
+    out = [f"# {rel}/ {_DOT} {total_hits:,} matches in {len(hits)} files ({scanned:,} text files scanned"
            + (", cap reached" if stop else "") + f") for {expr}" + (" (i)" if ignore_case else "")]
     for fp, total, first_no, first_txt in hits[:limit]:
         r = _rel(fp, cwd)
         out.append(f"{r}:{first_no}: {first_txt}" + (f"   ({total} matches)" if total > 1 else ""))
     if len(hits) > limit:
         out.append(f"# {len(hits) - limit} more files matched; narrow the pattern or pass --max")
+    nxt: dict[str, Any] | None = None
     if hits:
         r0 = _rel(hits[0][0], cwd)
-        out.append(f"# next: sr find {r0} {Q}{pattern}{Q} --context 3 · sr slice {r0} {hits[0][2]} {hits[0][2] + 40}")
+        out.append(f"# next: sr find {r0} {Q}{pattern}{Q} --context 3 {_DOT} sr slice {r0} {hits[0][2]} "
+                   f"{hits[0][2] + 40}")
+        nxt = {"path": r0, "line": hits[0][2]}
     _log_verb("find-dir", directory, out, matches=total_hits)
-    return NL.join(out)
+    data: dict[str, Any] = {"verb": "find", "dir": rel, "path": str(directory), "pattern": pattern,
+                            "regex": bool(regex), "ignore_case": bool(ignore_case),
+                            "total_matches": total_hits, "files_matched": len(hits), "scanned": scanned,
+                            "capped": bool(stop),
+                            "hits": [{"path": _rel(fp, cwd), "line": no, "matches": total, "text": txt}
+                                     for fp, total, no, txt in hits[:limit]],
+                            "next": nxt}
+    return NL.join(out), data
+
+
+def cmd_find_dir(directory: Path, rel: str, pattern: str, cwd: str | os.PathLike[str] | None, *,
+                 regex: bool = False, ignore_case: bool = False, max_matches: int | None = None,
+                 cfg: dict[str, Any] | None = None) -> str:
+    return find_dir_data(directory, rel, pattern, cwd, regex=regex, ignore_case=ignore_case,
+                         max_matches=max_matches, cfg=cfg)[0]
 
 
 def cache_dir() -> Path:
@@ -1178,12 +1688,31 @@ def _clip(line: str, width: int = 240) -> str:
     return line if len(line) <= width else line[: width - 3] + "..."
 
 
-def cmd_run(command: str, cwd: str | os.PathLike[str] | None, head: int = 0, tail: int = 10,
-            cfg: dict[str, Any] | None = None) -> tuple[str, int]:
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a timed-out command and its children (taskkill on Windows, killpg elsewhere)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run_data(command: str, cwd: str | os.PathLike[str] | None, head: int = 0, tail: int = 10,
+             cfg: dict[str, Any] | None = None,
+             timeout: float | None = None) -> tuple[str, int, dict[str, Any]]:
     """Run CMD with the full output saved to a file; print a bounded head/tail and the address of the rest."""
     cfg = {**DEFAULTS, **(cfg or load_config())}
     h = int(head or cfg.get("run_head") or 40)
     t = max(0, int(tail if tail is not None else 10))
+    limit = float(timeout if timeout is not None else (cfg.get("run_timeout") or 300))
     out_dir = cache_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -1191,9 +1720,27 @@ def cmd_run(command: str, cwd: str | os.PathLike[str] | None, head: int = 0, tai
     out_path = out_dir / f"run-{stamp}-{digest}.out"
     bash = shutil.which("bash")
     argv: Any = [bash, "-c", command] if bash else command
+    kwargs: dict[str, Any] = {"cwd": str(cwd) if cwd else None}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    timed_out = False
     with open(out_path, "wb") as fh:
-        proc = subprocess.run(argv, shell=not bash, cwd=str(cwd) if cwd else None, stdout=fh,
-                              stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(argv, shell=not bash, stdout=fh, stderr=subprocess.STDOUT, **kwargs)
+        try:
+            proc.wait(timeout=limit if limit > 0 else None)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+    code = 124 if timed_out else int(proc.returncode)
+    if timed_out:
+        with open(out_path, "ab") as fh:
+            fh.write((NL + f"[sr run] timed out after {limit:g}s; the command was killed" + NL).encode("utf-8"))
     raw = out_path.read_bytes()
     lines = split_lines(decode_bytes(raw))
     total = len(lines)
@@ -1201,8 +1748,8 @@ def cmd_run(command: str, cwd: str | os.PathLike[str] | None, head: int = 0, tai
     tail_n = t if t > 0 and total > h else 0
     tail_lines = lines[-tail_n:] if tail_n else []
     omitted = total - len(head_lines) - len(tail_lines)
-    out = [f"# run: {' '.join(command.split())[:160]}  (exit {proc.returncode}, {total:,} lines, "
-           f"{fmt_bytes(len(raw))})"]
+    status = f"exit {code}" + (f", TIMED OUT after {limit:g}s (killed)" if timed_out else "")
+    out = [f"# run: {' '.join(command.split())[:160]}  ({status}, {total:,} lines, {fmt_bytes(len(raw))})"]
     for i, ln in enumerate(head_lines):
         out.append(f"{i + 1}: {_clip(ln)}")
     if omitted > 0:
@@ -1215,11 +1762,33 @@ def cmd_run(command: str, cwd: str | os.PathLike[str] | None, head: int = 0, tai
     Q = chr(34)
     out.append(f"# full output kept out of context: {p} ({total:,} lines)")
     if omitted > 0:
-        out.append(f"# next: sr find {Q}{p}{Q} {Q}error|fail{Q} --regex -i · sr slice {Q}{p}{Q} 1 80 · sr look {Q}{p}{Q}")
+        out.append(f"# next: sr find {Q}{p}{Q} {Q}error|fail{Q} --regex -i {_DOT} sr slice {Q}{p}{Q} 1 80 "
+                   f"{_DOT} sr look {Q}{p}{Q}")
     shown_chars = sum(len(x) + 1 for x in out)
     _log_verb("run", out_path, out, saved_tokens=round(max(0, len(raw) - shown_chars) / CHARS_PER_TOKEN))
     _prune_cache()
-    return NL.join(out), int(proc.returncode)
+    data: dict[str, Any] = {"verb": "run", "command": command, "exit": code, "timed_out": timed_out,
+                            "lines": total, "bytes": len(raw), "saved": str(out_path), "omitted": omitted,
+                            "head": head_lines, "tail": tail_lines}
+    return NL.join(out), code, data
+
+
+def cmd_run(command: str, cwd: str | os.PathLike[str] | None, head: int = 0, tail: int = 10,
+            cfg: dict[str, Any] | None = None, timeout: float | None = None) -> tuple[str, int]:
+    text, code, _ = run_data(command, cwd, head, tail, cfg, timeout)
+    return text, code
+
+
+def tune_data(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = cfg or load_config()
+    st = stats(cfg)
+    return {"verb": "tune", "mode": cfg.get("mode"), "gate": cfg.get("gate"),
+            "thresholds": {k: cfg.get(k) for k in ("min_bytes", "min_lines", "bulk_min_bytes", "minified_line_chars",
+                                                   "nudge_chars", "truncate_chars", "slice_max_lines",
+                                                   "find_max_matches", "find_max_lines")},
+            "allow": [str(x) for x in (cfg.get("allow") or [])], "outcomes": st["outcomes"],
+            "followed": st["followed"], "retried": st["retried"], "ignored": st["ignored"],
+            "follow_rate": st["follow_rate"], "retried_paths": st["retried_paths"]}
 
 
 def tune_text(cfg: dict[str, Any] | None = None) -> str:
@@ -1275,6 +1844,345 @@ def cmd_allow(patterns: Sequence[str], remove: bool = False) -> str:
     return NL.join(out)
 
 
+def _short(v: Any, width: int = 40) -> str:
+    t = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    t = " ".join(t.split())
+    return t if len(t) <= width else t[: width - 1] + "..."
+
+
+def _is_iso(v: str) -> bool:
+    if len(v) < 10 or v[4:5] != "-":
+        return False
+    try:
+        datetime.fromisoformat(v.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _map_jsonl(sample: Sequence[str], profile: dict[str, Any], out: list[str]) -> None:
+    fields: dict[str, dict[str, Any]] = {}
+    parsed = 0
+    bad = 0
+    for ln in sample:
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            bad += 1
+            continue
+        if not isinstance(obj, dict):
+            bad += 1
+            continue
+        parsed += 1
+        for k, v in obj.items():
+            f = fields.setdefault(str(k), {"presence": 0, "types": {}, "values": {}, "sample": "",
+                                           "nmin": None, "nmax": None, "tmin": "", "tmax": "", "iso": 0,
+                                           "strs": 0})
+            f["presence"] += 1
+            tn = _tname(v)
+            f["types"][tn] = f["types"].get(tn, 0) + 1
+            if not f["sample"] and v not in (None, "", [], {}):
+                f["sample"] = _short(v)
+            if isinstance(v, bool) or v is None:
+                continue
+            if isinstance(v, (int, float)):
+                f["nmin"] = v if f["nmin"] is None else min(f["nmin"], v)
+                f["nmax"] = v if f["nmax"] is None else max(f["nmax"], v)
+            elif isinstance(v, str):
+                f["strs"] += 1
+                if len(f["values"]) < 500:
+                    f["values"][v] = f["values"].get(v, 0) + 1
+                if _is_iso(v):
+                    f["iso"] += 1
+                    if not f["tmin"] or v < f["tmin"]:
+                        f["tmin"] = v
+                    if not f["tmax"] or v > f["tmax"]:
+                        f["tmax"] = v
+    out.append(f"  {parsed:,} objects parsed in sample" + (f" · {bad} malformed lines" if bad else ""))
+    prof_fields: dict[str, Any] = {}
+    names = list(fields)
+    for k in names[:25]:
+        f = fields[k]
+        main = max(f["types"], key=lambda t: (f["types"][t], t))
+        typ = main + (("|" + "+".join(sorted(t for t in f["types"] if t != main))) if len(f["types"]) > 1 else "")
+        fill = round(100 * f["presence"] / max(1, parsed))
+        bits = [f"{k}", typ, f"present {fill}%"]
+        if f["iso"] and f["iso"] == f["strs"] and f["tmin"]:
+            bits.append(f"time {f['tmin']} .. {f['tmax']}")
+            prof_fields[k] = {"type": typ, "present": fill, "min": f["tmin"], "max": f["tmax"]}
+        elif f["nmin"] is not None and f["nmin"] != f["nmax"]:
+            bits.append(f"range {f['nmin']:g}..{f['nmax']:g}")
+            prof_fields[k] = {"type": typ, "present": fill, "min": f["nmin"], "max": f["nmax"]}
+        elif f["values"]:
+            top = sorted(f["values"].items(), key=lambda kv: (-kv[1], kv[0]))
+            if len(f["values"]) <= 12:
+                bits.append("values: " + ", ".join(f"{_short(v, 18)} x{c}" for v, c in top[:8]))
+            else:
+                bits.append(f"{len(f['values'])}{'+' if len(f['values']) >= 500 else ''} distinct")
+            prof_fields[k] = {"type": typ, "present": fill, "distinct": len(f["values"])}
+        if f["sample"]:
+            bits.append(f"e.g. {f['sample']}")
+        out.append("  " + "  ".join(bits))
+    if len(names) > 25:
+        out.append(f"  ... {len(names) - 25} more fields")
+    profile["fields"] = prof_fields
+    profile["objects"] = parsed
+    profile["malformed"] = bad
+
+
+def _map_csv(sample: Sequence[str], lang: str, profile: dict[str, Any], out: list[str]) -> None:
+    delim = chr(9) if lang == "tsv" else ","
+    rows = list(csv.reader(sample, delimiter=delim))
+    if not rows:
+        return
+    header = rows[0]
+    data_rows = [r for r in rows[1:] if any(c.strip() for c in r)]
+    ragged = sum(1 for r in data_rows if len(r) != len(header))
+    out.append(f"  {len(data_rows):,} data rows in sample · {len(header)} cols" + (f" · {ragged} ragged" if ragged else ""))
+    prof_cols: list[dict[str, Any]] = []
+    for ci, name in enumerate(header[:30]):
+        vals = [r[ci].strip() for r in data_rows if ci < len(r) and r[ci].strip()]
+        fill = round(100 * len(vals) / max(1, len(data_rows)))
+        nums: list[float] = []
+        ok_num = bool(vals)
+        for v in vals[:500]:
+            try:
+                nums.append(float(v))
+            except ValueError:
+                ok_num = False
+                break
+        if ok_num and nums:
+            typ = f"number {min(nums):g}..{max(nums):g}"
+        else:
+            isots = [v for v in vals if _is_iso(v)]
+            if vals and len(isots) == len(vals):
+                typ = f"time {min(vals)}..{max(vals)}"
+            else:
+                typ = "text"
+        distinct = len(set(vals[:2000]))
+        out.append(f"  {name[:22]:22} {typ[:30]:30} fill {fill:>3}%  {distinct}{'+' if len(vals) > 2000 else ''} distinct"
+                   + (f"  e.g. {_short(vals[0])}" if vals else ""))
+        prof_cols.append({"name": name, "type": typ, "fill": fill, "distinct": distinct})
+    if len(header) > 30:
+        out.append(f"  ... {len(header) - 30} more columns")
+    profile["cols"] = prof_cols
+    profile["sample_rows"] = len(data_rows)
+    profile["ragged"] = ragged
+
+
+def _describe(v: Any) -> str:
+    if isinstance(v, dict):
+        return f"object ({len(v)} keys)"
+    if isinstance(v, list):
+        return f"list[{len(v)}] of {_tname(v[0]) if v else 'empty'}"
+    if isinstance(v, str):
+        return f"string {_short(v)}"
+    if isinstance(v, bool):
+        return "bool"
+    if v is None:
+        return "null"
+    return f"number {v}"
+
+
+def _map_json(path: Path, size: int, profile: dict[str, Any], out: list[str]) -> None:
+    if size > 16_000_000:
+        out.append("  (over 16 MB: profile keys with jq, or sr find PATH <key>)")
+        return
+    try:
+        obj = json.loads(read_text(path))
+    except (ValueError, ReadError) as exc:
+        out.append(f"  not valid JSON: {exc}")
+        return
+    if isinstance(obj, dict):
+        keys = list(obj)
+        out.append(f"  object with {len(keys)} top-level keys")
+        prof: dict[str, str] = {}
+        for k in keys[:30]:
+            desc = _describe(obj[k])
+            out.append(f"  {str(k)[:24]:24} {desc[:80]}")
+            prof[str(k)] = desc
+        if len(keys) > 30:
+            out.append(f"  ... {len(keys) - 30} more keys")
+        profile["keys"] = prof
+    elif isinstance(obj, list):
+        out.append(f"  array of {len(obj):,} items" + (f" {_DOT} first item: {_tname(obj[0])}" if obj else ""))
+        dicts = [x for x in obj[:200] if isinstance(x, dict)]
+        if dicts:
+            counts: dict[str, int] = {}
+            for d in dicts:
+                for k in d:
+                    counts[str(k)] = counts.get(str(k), 0) + 1
+            out.append("  item keys: " + ", ".join(f"{k} ({round(100 * c / len(dicts))}%)"
+                                                    for k, c in counts.items())[:240])
+            profile["item_keys"] = counts
+    else:
+        out.append(f"  {_describe(obj)}")
+
+
+_LEVEL_RX = re.compile(r"(?:^|[^A-Z])(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|FATAL|CRITICAL)(?:[^A-Z]|$)")
+_TS_RX = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2})")
+_DIGITS_RX = re.compile(r"[0-9]+")
+
+
+def _map_log(sample: Sequence[str], profile: dict[str, Any], out: list[str]) -> None:
+    levels: dict[str, int] = {}
+    templates: dict[str, int] = {}
+    tmin, tmax = "", ""
+    for ln in sample:
+        m = _TS_RX.search(ln)
+        if m:
+            t = m.group(1)
+            if not tmin or t < tmin:
+                tmin = t
+            if not tmax or t > tmax:
+                tmax = t
+        lm = _LEVEL_RX.search(ln.upper())
+        if lm:
+            lv = "WARN" if lm.group(1) == "WARNING" else lm.group(1)
+            levels[lv] = levels.get(lv, 0) + 1
+        body = ln[m.end():].strip() if m else ln.strip()
+        key = _DIGITS_RX.sub("#", body)[:70]
+        if key:
+            templates[key] = templates.get(key, 0) + 1
+    n = max(1, len(sample))
+    if levels:
+        order = sorted(levels.items(), key=lambda kv: (-kv[1], kv[0]))
+        out.append("  levels: " + ", ".join(f"{k} {v:,} ({round(100 * v / n)}%)" for k, v in order[:8]))
+    else:
+        out.append("  no log levels recognised in sample")
+    if tmin:
+        out.append(f"  time span: {tmin} .. {tmax}")
+    top = sorted(templates.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    if top:
+        out.append(f"  message templates (top {len(top)} of {len(templates):,}):")
+        out.extend(f"    {c:>7,}  {tpl[:90]}" for tpl, c in top)
+    profile["levels"] = levels
+    profile["templates"] = [{"count": c, "template": t} for t, c in top]
+    profile["time_min"] = tmin
+    profile["time_max"] = tmax
+
+
+def map_data(raw: str, cwd: str | os.PathLike[str] | None,
+             cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    """Profile of a data file in about one screen: fields/columns, types, samples, time span, levels."""
+    cfg = {**DEFAULTS, **(cfg or load_config())}
+    raw, _ = parse_address(raw)
+    path = resolve_target(raw, cwd)
+    if not path.is_file():
+        raise ReadError(f"no such file: {raw}")
+    if is_binary(path):
+        raise ReadError(f"{raw} is a binary file ({fmt_bytes(path.stat().st_size)}); sr reads text only")
+    rel = _rel(path, cwd)
+    lang = lang_of(path)
+    if lang not in ("jsonl", "csv", "tsv", "json", "log", "text"):
+        text, data = look_data(raw, cwd, cfg)
+        return text, {**data, "verb": "map", "fallback": "look"}
+    size = path.stat().st_size
+    enc = file_encoding(path)
+    n = count_lines_bytes(path)[1]
+    cap = int(cfg.get("map_sample") or 5000)
+    sample = read_head_lines(path, cap)
+    sampled = n > len(sample)
+    out = [f"sparse-read map {_DOT} {rel}",
+           f"{n:,} lines {_DOT} {fmt_bytes(size)} {_APX} {fmt_k(size / CHARS_PER_TOKEN)} tokens {_DOT} {lang}"
+           + (f" {_DOT} {enc}" if enc != "utf-8" else "")
+           + (f" {_DOT} profiled from first {len(sample):,} lines" if sampled else "")]
+    profile: dict[str, Any] = {}
+    if lang == "jsonl":
+        _map_jsonl(sample, profile, out)
+    elif lang in ("csv", "tsv"):
+        _map_csv(sample, lang, profile, out)
+    elif lang == "json":
+        _map_json(path, size, profile, out)
+    else:
+        _map_log(sample, profile, out)
+    Q = chr(34)
+    suggested = [f"sr slice {rel} 1 60", f"sr find {rel} {Q}error|fail{Q} --regex -i --context 2"]
+    if sampled:
+        suggested.append(f"sr slice {rel} {n - 30} {n}   (the tail was not profiled)")
+    out.append("suggested:")
+    out.extend("  " + x for x in suggested)
+    _log_verb("map", path, out)
+    data = {"verb": "map", "path": str(path), "rel": rel, "lang": lang, "lines": n, "bytes": size,
+            "encoding": enc, "sampled_lines": len(sample) if sampled else n, "profile": profile,
+            "suggested": suggested}
+    return NL.join(out), data
+
+
+def cmd_map(raw: str, cwd: str | os.PathLike[str] | None, cfg: dict[str, Any] | None = None) -> str:
+    return map_data(raw, cwd, cfg)[0]
+
+def why_data(cwd: str | os.PathLike[str] | None = None,
+             cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    """Explain this session's last gate/nudge decisions and what has been read so far."""
+    cfg = cfg or load_config()
+    sid = current_session()
+    out = [f"sparse-read why (session {sid or 'none: $FREEHAND_SESSION is not set'})"]
+    out.append(f"  mode: {cfg.get('mode')}  gate: {cfg.get('gate')}  thresholds: plain >= {cfg.get('min_bytes')} B "
+               f"and {cfg.get('min_lines')} lines; bulk from {cfg.get('bulk_min_bytes')} B; nudge over "
+               f"{cfg.get('nudge_chars')} chars")
+    data: dict[str, Any] = {"verb": "why", "session": sid, "mode": cfg.get("mode"), "gate": cfg.get("gate"),
+                            "thresholds": {k: cfg.get(k) for k in ("min_bytes", "min_lines", "bulk_min_bytes",
+                                                                    "nudge_chars", "truncate_chars", "slice_max_lines")}}
+    if not sid:
+        out.append("  no session: run sr from a FreeHand bash call to see that session's gate decisions")
+        return NL.join(out), data
+    state = load_session_state(sid)
+    mine = [e for e in read_ledger() if e.get("session") == sid]
+    gates = [e for e in mine if e.get("kind") == "gate"]
+    outcomes = [e for e in mine if e.get("kind") == "outcome"]
+    nudges = [e for e in mine if e.get("kind") == "nudge"]
+    pending = state.get("pending") or {}
+    out.append(f"  state: {_state_path(sid)} (schema {state.get('schema')})")
+    out.append(f"  this session: {len(gates)} redirect(s), {len(nudges)} nudge(s), {len(pending)} open, "
+               f"{len(state.get('gated') or {})} file(s) allowed whole after a redirect")
+    last = gates[-1] if gates else None
+    if last:
+        out.append(f"  last redirect: {last.get('path')}  ({last.get('reason')}, {last.get('lines')} lines, "
+                   f"~{fmt_k(last.get('avoided_tokens') or 0)} tokens kept out)")
+        out.append(f"    command: {' '.join(str(last.get('cmd') or '').split())[:140]}")
+        oc = None
+        for e in reversed(outcomes):
+            if e.get("path") == last.get("path"):
+                oc = e
+                break
+        meaning = {"followed": "an sr command came next: the redirect was followed",
+                   "retried": "the same whole read was re-run: allowed once per file",
+                   "ignored": "the agent moved on without reading it"}
+        if oc:
+            out.append(f"    outcome: {oc.get('outcome')} after {oc.get('after_s')} s "
+                       f"({meaning.get(str(oc.get('outcome')), '')})")
+        else:
+            out.append("    outcome: still open")
+    else:
+        out.append("  no redirect yet in this session")
+    if nudges:
+        nl = nudges[-1]
+        out.append(f"  last nudge: {int(nl.get('chars') or 0):,} chars (~{fmt_k(nl.get('spent_tokens') or 0)} tokens) "
+                   + ("truncated output; the note points at the saved file" if nl.get("truncated")
+                      else "advisory note only"))
+    for rec in list(pending.values())[:3]:
+        out.append(f"  open redirect: {rec.get('path')} (command: {' '.join(str(rec.get('cmd') or '').split())[:100]})")
+    seen = state.get("seen") or {}
+    if seen:
+        out.append("  coverage (lines seen this session):")
+        by_key = {os.path.normcase(str(g.get("path"))): str(g.get("path")) for g in gates}
+        for key, rngs in list(seen.items())[:8]:
+            label = _rel(Path(by_key[key]), cwd) if key in by_key else Path(key).name
+            out.append(f"    {label}: {_range_str(merge_ranges(rngs))}")
+    else:
+        out.append("  coverage: no lines read with sr yet this session")
+    data.update({"state_file": str(_state_path(sid)), "redirects": len(gates), "nudges": len(nudges),
+                 "last_redirect": last, "last_outcome": outcomes[-1] if outcomes else None,
+                 "pending": list(pending.values()), "seen": seen})
+    return NL.join(out), data
+
+
+def cmd_why(cwd: str | os.PathLike[str] | None = None, cfg: dict[str, Any] | None = None) -> str:
+    return why_data(cwd, cfg)[0]
+
 
 # ---- stats, doctor, selftest -------------------------------------------------------------------------------------- #
 
@@ -1321,11 +2229,13 @@ def stats(cfg: dict[str, Any] | None = None, session: str | None = None) -> dict
         "follow_rate": round(followed / resolved, 3) if resolved else 0.0,
         "retried_paths": retried_paths,
         "top_files": sorted(by_file.items(), key=lambda kv: -kv[1])[:8],
+        "estimate": "tokens = chars / 4",
     }
 
 
 def stats_text(st: dict[str, Any]) -> str:
     out = [f"sparse-read stats (mode: {st['mode']})",
+           "  estimates: tokens = chars / 4; a real tokenizer differs by roughly 10-20%",
            f"  redirects: {st['redirects']} whole-file reads turned into an address "
            f"(~{fmt_k(st['avoided_tokens'])} tokens kept out of context, {fmt_bytes(st['avoided_bytes'])})",
            f"  nudges:    {st['nudges']} large output(s) flagged after the fact (~{fmt_k(st['nudged_tokens_spent'])} "
@@ -1346,7 +2256,7 @@ def stats_text(st: dict[str, Any]) -> str:
     return NL.join(out)
 
 
-def doctor() -> str:
+def doctor(bench: bool = False) -> str:
     cfg = load_config()
     ok = True
     lines = [f"sparse-read {VERSION} doctor"]
@@ -1396,19 +2306,93 @@ def doctor() -> str:
         lines.append(f"  ledger: {led} ({len(read_ledger())} entries" + (f", {bad} unreadable lines" if bad else "") + ")")
     else:
         lines.append(f"  ledger: {led} (not created yet)")
+    if bench:
+        ok = _bench(cfg, lines) and ok
     lines.append("  status: OK" if ok else "  status: problems found above")
     return "\n".join(lines)
+
+
+def _bench(cfg: dict[str, Any], lines: list[str]) -> bool:
+    """Measure the gate in-process (redirect + fast path) and end-to-end through the hook process."""
+    import statistics
+    old_sr, old_fh = os.environ.get("SR_HOME"), os.environ.get("FREEHAND_HOME")
+    tmp = Path(tempfile.mkdtemp(prefix="sr-bench-"))
+    good = True
+    try:
+        os.environ["SR_HOME"] = str(tmp / "state")
+        os.environ["FREEHAND_HOME"] = str(tmp / "fh")
+        cwd = str(tmp)
+        big = tmp / "big.log"
+        big.write_text("".join(f"2026-01-01 INFO line {i} value={i * 7}" + NL for i in range(1, 3001)),
+                       encoding="utf-8")
+        old = time.time() - 86400 * 3
+        os.utime(big, (old, old))
+        led = ledger_path()
+        led.parent.mkdir(parents=True, exist_ok=True)
+        with open(led, "w", encoding="utf-8", newline=NL) as fh:
+            for _ in range(10000):
+                fh.write(json.dumps({"ts": "2026-01-01T00:00:00Z", "kind": "verb", "verb": "slice",
+                                     "chars": 400, "tokens": 100}) + NL)
+        redirect: list[float] = []
+        for i in range(30):
+            t0 = time.perf_counter()
+            gate_decision({"session": f"bench{i}", "cwd": cwd, "command": f"cat {big}"}, cfg)
+            redirect.append((time.perf_counter() - t0) * 1000)
+        fast: list[float] = []
+        for _ in range(30):
+            t0 = time.perf_counter()
+            gate_decision({"session": "benchfast", "cwd": cwd, "command": "echo hello"}, cfg)
+            fast.append((time.perf_counter() - t0) * 1000)
+        avg = statistics.mean(redirect)
+        p95 = sorted(redirect)[int(len(redirect) * 0.95) - 1]
+        favg = statistics.mean(fast)
+        budget = float(cfg.get("bench_budget_ms") or 25)
+        gate_ok = avg <= budget and favg <= budget
+        good = good and gate_ok
+        lines.append(f"  bench gate: redirect avg {avg:.1f} ms, p95 {p95:.1f} ms; fast path (no candidate) avg "
+                     f"{favg:.1f} ms over 30 decisions each (budget {budget:g} ms; 10k-entry ledger, 3,000-line "
+                     f"file) " + ("OK" if gate_ok else "OVER BUDGET"))
+        hook = Path(__file__).resolve().parent / "sr_hook.py"
+        if hook.exists():
+            hs: list[float] = []
+            for i in range(5):
+                t0 = time.perf_counter()
+                subprocess.run([sys.executable, str(hook), "pre_bash"],
+                               input=json.dumps({"event": "pre_bash", "session": f"hook{i}", "cwd": cwd,
+                                                 "command": f"cat {big}"}),
+                               text=True, capture_output=True, timeout=30)
+                hs.append((time.perf_counter() - t0) * 1000)
+            havg = statistics.mean(hs)
+            hbudget = float(cfg.get("hook_budget_ms") or 300)
+            hok = havg <= hbudget
+            good = good and hok
+            lines.append(f"  bench hook: avg {havg:.0f} ms end-to-end per pre_bash (python startup included; "
+                         f"budget {hbudget:g} ms) " + ("OK" if hok else "OVER BUDGET"))
+    except Exception as exc:  # noqa: BLE001
+        good = False
+        lines.append(f"  bench: failed ({exc!r})")
+    finally:
+        for key, val in (("SR_HOME", old_sr), ("FREEHAND_HOME", old_fh)):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        shutil.rmtree(tmp, ignore_errors=True)
+    return good
 
 
 def selftest() -> str:
     """Exercise classification, the gate, outcomes, the verbs and the note in a throwaway state dir."""
     import shutil as _sh
     old_sr, old_fh = os.environ.get("SR_HOME"), os.environ.get("FREEHAND_HOME")
+    old_fhs, old_srs = os.environ.get("FREEHAND_SESSION"), os.environ.get("SR_SESSION")
     tmp = Path(tempfile.mkdtemp(prefix="sr-selftest-"))
     checks: list[str] = []
     try:
         os.environ["SR_HOME"] = str(tmp / "state")
         os.environ["FREEHAND_HOME"] = str(tmp / "fh")
+        os.environ.pop("FREEHAND_SESSION", None)
+        os.environ.pop("SR_SESSION", None)
         cfg = load_config()
         big = tmp / "big.log"
         big.write_text("".join(f"2026-01-01 INFO line {i} value={i * 7}" + NL for i in range(1, 6001)), encoding="utf-8")
@@ -1499,10 +2483,84 @@ def selftest() -> str:
         st = stats(cfg)
         assert st["redirects"] >= 1 and st["nudges"] == 2 and st["verb_calls"] >= 3 and st["by_verb"], st
         checks.append("stats")
+        gd = tmp / "gl"
+        gd.mkdir()
+        gl = gd / "g1.log"
+        gl.write_text(big.read_text(encoding="utf-8"), encoding="utf-8")
+        old = time.time() - 3 * 86400
+        os.utime(gl, (old, old))
+        assert len(gate_candidates("cat *.log", str(gd), cfg)) == 1
+        assert len(gate_candidates("cat g?.log", str(gd), cfg)) == 1
+        assert gate_candidates("cat *.txt", str(gd), cfg) == []
+        checks.append("glob gate")
+        encf = tmp / "cp.txt"
+        encf.write_text("caf" + chr(233) + NL + "x" * 25000 + NL, encoding="cp1252")
+        assert file_encoding(encf) == "cp1252", file_encoding(encf)
+        assert read_text(encf).splitlines()[0] == "caf" + chr(233)
+        u16 = tmp / "u16.txt"
+        u16.write_bytes(("h" + chr(233) + "llo" + NL + "y" * 25000 + NL).encode("utf-16"))
+        assert file_encoding(u16) == "utf-16", file_encoding(u16)
+        assert read_text(u16).splitlines()[0] == "h" + chr(233) + "llo"
+        assert "cp1252" in cmd_look(str(encf), cwd, cfg)
+        checks.append("encodings cp1252/utf-16")
+        os.environ["SR_SESSION"] = "cov-session"
+        record_seen(big, [[1, 20]])
+        record_seen(big, [[21, 30], [100, 110]])
+        assert seen_ranges(big) == [[1, 30], [100, 110]], seen_ranges(big)
+        card_cov = cmd_look(str(big), cwd, cfg)
+        assert "coverage this session: seen 1-30, 100-110" in card_cov and "unseen 31-99" in card_cov, card_cov
+        d_cov = gate_decision({"session": "cov-session", "cwd": cwd, "command": f"cat {big}"}, cfg)
+        assert d_cov and "Already read this session: 1-30, 100-110" in d_cov and len(d_cov) <= 1000, d_cov
+        why_txt, why_d = why_data(cwd, cfg)
+        assert "cov-session" in why_txt and why_d["session"] == "cov-session" and why_d["redirects"] >= 1, why_txt
+        os.environ.pop("SR_SESSION", None)
+        checks.append("coverage + why")
+        legacy = tmp / "state" / "sessions" / "legacy.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(json.dumps({"gated": {"k": 1}, "nudged": {}}), encoding="utf-8")
+        mig = load_session_state("legacy")
+        assert mig["schema"] == STATE_SCHEMA and mig["seen"] == {} and mig["gated"] == {"k": 1}, mig
+        checks.append("state migration")
+        t_sl, d_sl = slice_data(str(big), 5, 7, cwd, cfg)
+        assert d_sl["verb"] == "slice" and [x["n"] for x in d_sl["lines"]] == [5, 6, 7] and d_sl["total_lines"] == 6000
+        t_f, d_f = find_data(str(big), " line 42 value=", cwd, cfg=cfg)
+        assert d_f["total"] == 1 and d_f["lines"][0]["n"] == 42 and d_f["lines"][0]["text"].startswith("42: ") is False
+        t_l, d_l = look_data(str(big), cwd, cfg)
+        assert d_l["lines"] == 6000 and d_l["verb"] == "look" and "shape: 6,000 non-blank" in t_l, t_l
+        t_n, d_n = near_data(str(big), 42, cwd, 1, cfg)
+        assert d_n["line"] == 42 and sum(1 for x in d_n["lines"] if x["target"]) == 1
+        t_tl, d_tl = tail_data(str(big), 2, cwd, cfg)
+        assert d_tl["end"] == 6000 and len(d_tl["lines"]) == 2
+        t_m, d_m = map_data(str(jl), cwd, cfg)
+        assert d_m["profile"]["objects"] == 2000 and "level" in d_m["profile"]["fields"], d_m
+        t_m2, d_m2 = map_data(str(cs), cwd, cfg)
+        assert d_m2["profile"]["sample_rows"] == 2000 and d_m2["profile"]["cols"][0]["name"] == "id", d_m2
+        t_m3, d_m3 = map_data(str(big), cwd, cfg)
+        assert d_m3["profile"]["levels"].get("INFO") == 5000 and d_m3["sampled_lines"] == 5000, d_m3
+        assert "message templates" in t_m3
+        checks.append("map + json data")
+        (gd / "keep.txt").write_text("needle haystack" + NL + "needle again" + NL, encoding="utf-8")
+        (gd / "skip.txt").write_text("needle in skipped file" + NL, encoding="utf-8")
+        assert "skip.txt" in cmd_find(str(gd), "needle", cwd, cfg=cfg)
+        (tmp / ".sparseread.json").write_text(json.dumps({"ignore": ["skip.txt"]}), encoding="utf-8")
+        fdir2 = cmd_find(str(gd), "needle", cwd, cfg=cfg)
+        assert "skip.txt" not in fdir2 and "keep.txt" in fdir2, fdir2
+        dcard2 = cmd_look(str(gd), cwd, cfg)
+        assert "ignored" in dcard2 and "skip.txt" not in dcard2, dcard2
+        (tmp / ".sparseread.json").unlink()
+        checks.append("ignore globs")
+        sleep_cmd = "'" + sys.executable + "' -c 'import time; time.sleep(10)'"
+        rtext, rcode = cmd_run(sleep_cmd, cwd, 1, 1, cfg, timeout=1)
+        assert rcode == 124 and "TIMED OUT" in rtext, rtext
+        checks.append("run timeout")
+        man = json.loads((Path(__file__).resolve().parent / "addon.json").read_text(encoding="utf-8"))
+        assert VERSION == man["version"] == version(), (VERSION, man.get("version"))
+        checks.append("version single source")
     except AssertionError as exc:
         return f"selftest FAILED: {exc!r} (passed: {', '.join(checks) or 'none'})"
     finally:
-        for key, val in (("SR_HOME", old_sr), ("FREEHAND_HOME", old_fh)):
+        for key, val in (("SR_HOME", old_sr), ("FREEHAND_HOME", old_fh), ("FREEHAND_SESSION", old_fhs),
+                         ("SR_SESSION", old_srs)):
             if val is None:
                 os.environ.pop(key, None)
             else:
