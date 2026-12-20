@@ -36,6 +36,12 @@ NL = chr(10)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import srlib as sr  # noqa: E402
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:  # noqa: BLE001 - e.g. a stream without reconfigure()
+        pass
+
 
 def _cwd(args: argparse.Namespace) -> str:
     return str(args.cwd or os.getcwd())

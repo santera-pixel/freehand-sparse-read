@@ -25,6 +25,10 @@ def _payload() -> dict:
 
 def main() -> int:
     try:
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:  # noqa: BLE001 - streams without reconfigure()
+        pass
+    try:
         event = sys.argv[1] if len(sys.argv) > 1 else "post_bash"
         payload = _payload()
         sys.path.insert(0, str(Path(__file__).resolve().parent))

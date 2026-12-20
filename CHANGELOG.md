@@ -3,6 +3,7 @@
 ## 1.0.1 — 2026-12-20
 
 - **Fix:** the CLI resolved its working directory from the `PWD` environment variable before `getcwd()`, so a caller that changed directory programmatically (subprocess, IDE runner, scheduled task) could read the wrong folder. It now uses the real process working directory; regression test added.
+- **Fix:** the CLI and the hook now force UTF-8 on stdout/stderr (`errors="replace"`), so `sr look` no longer crashes on a cp1252 Windows console (found by CI on the new test; regression test added).
 - **Visuals:** before/after terminal comparison, animated demo (`assets/demo.gif`, `assets/demo.mp4`), token-per-task and context-growth charts, and a how-it-works diagram, all rendered from real command output.
 - **Benchmarks:** reproducible six-task benchmark (`benchmarks/`: fixture generator, measurement script, `results.json`): 608,295 → 5,437 tokens, 99.1% less context.
 

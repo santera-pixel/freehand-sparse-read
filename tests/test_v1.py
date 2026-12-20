@@ -401,5 +401,15 @@ class CwdTests(Base):
         self.assertIn("note.txt", p.stdout)
 
 
+class ConsoleEncodingTests(Base):
+    def test_look_output_survives_non_utf8_console(self):
+        self.write("note.txt", "alpha" + NL + "beta" + NL)
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        p = subprocess.run([sys.executable, SR_PY, "look", "note.txt"], cwd=self.cwd, capture_output=True,
+                           text=True, encoding="utf-8", env=env, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("≈", p.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
