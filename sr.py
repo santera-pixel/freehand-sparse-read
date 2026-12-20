@@ -38,7 +38,7 @@ import srlib as sr  # noqa: E402
 
 
 def _cwd(args: argparse.Namespace) -> str:
-    return str(args.cwd or os.environ.get("PWD") or os.getcwd())
+    return str(args.cwd or os.getcwd())
 
 
 def _out(data: dict, as_json: bool, text: str) -> None:

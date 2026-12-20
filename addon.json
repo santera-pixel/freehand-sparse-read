@@ -1,7 +1,7 @@
 {
   "id": "sparse-read",
   "name": "Sparse Read",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "kind": "CLI",
   "description": "Address-based sparse reading for big files and big command output: `sr look` gives a file or directory card (size, shape, outline, what this session already read, suggested reads), `sr map` profiles a data file (jsonl fields and time span, csv columns and types, json keys, log levels and message templates), `sr find` locates lines, `sr slice`/`sr near`/`sr tail` print a line-numbered range, `sr run` keeps a command's full output in a file and prints only head/tail under a timeout; the pre_bash gate turns a whole-file cat (globs included) into one of those, and the post_bash note rescues truncated output.",
   "when": "Before reading any big file whole (cat/type/Get-Content/Import-Csv on logs, jsonl/csv, bundles, long code or data files), before running a command whose output could be huge (`sr run`), when you need the shape of a data file (`sr map`), and whenever a command's output was truncated.",

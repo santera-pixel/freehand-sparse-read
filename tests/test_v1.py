@@ -389,5 +389,17 @@ class RunTests(Base):
         self.assertIn("full output kept out of context", t)
 
 
+
+class CwdTests(Base):
+    def test_cli_uses_real_cwd_not_stale_pwd(self):
+        self.write("note.txt", "alpha" + NL + "beta" + NL)
+        env = dict(os.environ)
+        env["PWD"] = str(Path(self.tmp).anchor)  # stale PWD pointing elsewhere
+        p = subprocess.run([sys.executable, SR_PY, "look", "note.txt"], cwd=self.cwd, capture_output=True,
+                           text=True, encoding="utf-8", env=env, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("note.txt", p.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

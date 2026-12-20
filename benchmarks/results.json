@@ -1,0 +1,79 @@
+{
+ "method": "tokens estimated as chars/4 (same estimator as sr stats); naive = full file read (cat), sparse = real sr output",
+ "tasks": [
+  {
+   "id": "orient",
+   "title": "Orient in a 5,000-line log",
+   "file": "logs/orders.log",
+   "naive_cmd": "cat logs/orders.log",
+   "naive_chars": 480142,
+   "naive_tokens": 120036,
+   "sparse_cmd": "sr look logs/orders.log",
+   "sparse_chars": 618,
+   "sparse_tokens": 154
+  },
+  {
+   "id": "find",
+   "title": "Find the one ERROR line",
+   "file": "logs/orders.log",
+   "naive_cmd": "cat logs/orders.log",
+   "naive_chars": 480142,
+   "naive_tokens": 120036,
+   "sparse_cmd": "sr find logs/orders.log ERROR --context 2",
+   "sparse_chars": 11729,
+   "sparse_tokens": 2932
+  },
+  {
+   "id": "slice",
+   "title": "Read lines 2700-2740 around a hit",
+   "file": "logs/orders.log",
+   "naive_cmd": "cat logs/orders.log",
+   "naive_chars": 480142,
+   "naive_tokens": 120036,
+   "sparse_cmd": "sr slice logs/orders.log 2700 2740",
+   "sparse_chars": 4198,
+   "sparse_tokens": 1050
+  },
+  {
+   "id": "map",
+   "title": "Understand the JSONL event schema",
+   "file": "data/events.jsonl",
+   "naive_cmd": "cat data/events.jsonl",
+   "naive_chars": 489427,
+   "naive_tokens": 122357,
+   "sparse_cmd": "sr map data/events.jsonl",
+   "sparse_chars": 857,
+   "sparse_tokens": 214
+  },
+  {
+   "id": "symbol",
+   "title": "Locate refund_order in a 700-line module",
+   "file": "src/orders.py",
+   "naive_cmd": "cat src/orders.py",
+   "naive_chars": 23176,
+   "naive_tokens": 5794,
+   "sparse_cmd": "sr find src/orders.py 'def refund_order' --context 14",
+   "sparse_chars": 1205,
+   "sparse_tokens": 301
+  },
+  {
+   "id": "tail",
+   "title": "See the latest 30 lines",
+   "file": "logs/orders.log",
+   "naive_cmd": "cat logs/orders.log",
+   "naive_chars": 480142,
+   "naive_tokens": 120036,
+   "sparse_cmd": "sr tail logs/orders.log 30",
+   "sparse_chars": 3143,
+   "sparse_tokens": 786
+  }
+ ],
+ "totals": {
+  "naive_tokens": 608295,
+  "sparse_tokens": 5437,
+  "saved_tokens": 602858,
+  "saved_pct": 99.1,
+  "naive_chars": 2433171,
+  "sparse_chars": 21750
+ }
+}

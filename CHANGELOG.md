@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 — 2026-12-20
+
+- **Fix:** the CLI resolved its working directory from the `PWD` environment variable before `getcwd()`, so a caller that changed directory programmatically (subprocess, IDE runner, scheduled task) could read the wrong folder. It now uses the real process working directory; regression test added.
+- **Visuals:** before/after terminal comparison, animated demo (`assets/demo.gif`, `assets/demo.mp4`), token-per-task and context-growth charts, and a how-it-works diagram, all rendered from real command output.
+- **Benchmarks:** reproducible six-task benchmark (`benchmarks/`: fixture generator, measurement script, `results.json`): 608,295 → 5,437 tokens, 99.1% less context.
+
 ## 1.0.0 - 2026-12-20
 
 ### Added

@@ -4,6 +4,30 @@ Address-based sparse reading for FreeHand, at the bash boundary. A big file is n
 by address `PATH:START-END`. Windows-first, stdlib only, deterministic output (no timestamps, safe for the prompt
 cache), no daemon, no port, no MCP server, no LLM calls.
 
+## See it
+
+**Without sparse-read, the agent reads the whole file. With it, the gate stops the dump once and points at `sr`.**
+
+![Before/after comparison: cat logs/orders.log vs the blocked gate and sr look, sr find, sr map](assets/before-after.png)
+
+![Animated demo: cat is blocked, then sr look, sr find and sr map answer from the same file](assets/demo.gif)
+
+*Animated demo (~15 s, real command output; [MP4 version](assets/demo.mp4)).*
+
+### What the numbers look like
+
+Six real tasks on a 474 KB log, a 481 KB JSONL stream and a 700-line module — the fixture and method are in
+[`benchmarks/`](benchmarks/README.md), and the measurement script is reproducible: **608,295 → 5,437 tokens
+(99.1% less context)**.
+
+![Tokens per task: naive whole-file reads vs sr verbs](assets/tokens-per-task.png)
+
+![Cumulative context growth over the same six tasks](assets/context-growth.png)
+
+![How sparse-read works: one gate at the bash boundary](assets/how-it-works.png)
+
+The technical sections start here.
+
 ## Install
 
 Requirements: FreeHand, `git` on PATH, Python 3.11+ (stdlib only, nothing to pip install). Built and tested on
